@@ -1,0 +1,6 @@
+openai
+python-dotenv
+faster-whisper
+sounddevice
+numpy
+piper-tts
