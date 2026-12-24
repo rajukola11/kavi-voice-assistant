@@ -3,7 +3,7 @@ Kavi: speak -> faster-whisper (local GPU) -> LLM picks a tool -> Python runs it 
 Hands-free: say "Kavi, open Chrome". For 8 seconds after a reply, follow-ups don't need "Kavi".
 
 Setup:
-    sudo apt install libportaudio2 alsa-utils
+    sudo apt install libportaudio2 alsa-utils tesseract-ocr xdotool
     pip install piper-tts
     mkdir -p voices && cd voices
     wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
@@ -29,6 +29,9 @@ import numpy as np
 import sounddevice as sd
 from faster_whisper import WhisperModel
 from openai import OpenAI
+import mss
+import pytesseract
+from PIL import Image, ImageDraw
 
 client = OpenAI()  # reads OPENAI_API_KEY from env; the model never sees it
 MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
@@ -95,6 +98,109 @@ def create_folder(path: str) -> str:
     return f"Created {target}."
 
 
+# ---------- screen reading (100% local: screenshot + Tesseract OCR + xdotool) ----------
+# Privacy: the screenshot and the text read from it NEVER go to OpenAI.
+# The model only sends the word to look for ("Job") and only gets back "clicked" or "not found".
+
+RISKY_WORDS = {"delete", "remove", "pay", "buy", "send", "submit", "transfer", "confirm", "uninstall", "format"}
+
+
+def _grab(region=None):
+    """Screenshot (all monitors, or one region). Returns PIL image and its top-left offset."""
+    Shot = getattr(mss, "MSS", None) or mss.mss  # newer mss renamed the class
+    with Shot() as sct:
+        mon = region or sct.monitors[0]
+        shot = sct.grab(mon)
+    return Image.frombytes("RGB", shot.size, shot.rgb), mon["left"], mon["top"]
+
+
+def _screen_words(region=None):
+    """OCR the screen locally, return words with their screen positions (in reading order)."""
+    img, left, top = _grab(region)
+    gray = img.convert("L")
+    gray = gray.resize((gray.width * 2, gray.height * 2))  # upscale helps small UI text
+    data = pytesseract.image_to_data(gray, output_type=pytesseract.Output.DICT)
+    words = []
+    for i, w in enumerate(data["text"]):
+        w = w.strip()
+        if w and float(data["conf"][i]) > 40:
+            x = left + (data["left"][i] + data["width"][i] // 2) // 2
+            y = top + (data["top"][i] + data["height"][i] // 2) // 2
+            words.append((w.lower().strip(".,:;!?()[]\"'"), x, y, w))
+    return words, img, left, top
+
+
+def _active_window_region():
+    """Geometry of the focused window, so we don't read the whole screen."""
+    try:
+        out = subprocess.run(["xdotool", "getactivewindow", "getwindowgeometry", "--shell"],
+                             capture_output=True, text=True).stdout
+        g = dict(line.split("=") for line in out.split())
+        return {"left": int(g["X"]), "top": int(g["Y"]), "width": int(g["WIDTH"]), "height": int(g["HEIGHT"])}
+    except Exception:
+        return None
+
+
+def _find(target: str, words):
+    """Find a label on screen. Multi-word labels may wrap onto two lines (like 'Raju' over 'Job'),
+    so each next word just has to be close to the previous one. Returns (x, y) of its middle, or None."""
+    parts = [t.strip(".,:;!?\"'") for t in target.lower().split() if t.strip(".,:;!?\"'")]
+    if not parts:
+        return None
+    for first in (w for w in words if w[0].startswith(parts[0])):
+        chain = [first]
+        for p in parts[1:]:
+            px, py = chain[-1][1], chain[-1][2]
+            near = [w for w in words if w[0].startswith(p) and w is not chain[-1]
+                    and abs(w[1] - px) < 150 and 0 <= w[2] - py < 40 or
+                    (w[0].startswith(p) and abs(w[2] - py) < 8 and 0 < w[1] - px < 200)]
+            if not near:
+                break
+            chain.append(min(near, key=lambda w: abs(w[1] - px) + abs(w[2] - py)))
+        if len(chain) == len(parts):
+            xs, ys = [w[1] for w in chain], [w[2] for w in chain]
+            return sum(xs) // len(xs), sum(ys) // len(ys)
+    return None
+
+
+DEBUG_SHOT = Path("/tmp/kavi_last_click.png")  # local only: last screenshot with a red dot where Kavi clicked
+
+
+def click_on_screen(text: str) -> str:
+    """Find text on screen, click it, then check the screen actually changed."""
+    if any(r in text.lower() for r in RISKY_WORDS):
+        if not confirm(f"That clicks {text}. Are you sure? Say yes or no."):
+            return "Cancelled by user."
+    for _ in range(5):
+        words, img, left, top = _screen_words()
+        pos = _find(text, words)
+        if pos:
+            x, y = pos
+            subprocess.run(["xdotool", "mousemove", str(x), str(y)])
+            time.sleep(0.15)                      # let the app register the hover
+            subprocess.run(["xdotool", "click", "1"])
+            d = ImageDraw.Draw(img)
+            d.ellipse((x - left - 8, y - top - 8, x - left + 8, y - top + 8), outline="red", width=3)
+            img.save(DEBUG_SHOT)
+            time.sleep(1.5)                       # did anything happen?
+            if _find(text, _screen_words()[0]) == pos:
+                return (f"Clicked '{text}', but it is still on the screen in the same place, "
+                        "so the click may not have worked.")
+            return f"Clicked '{text}' and the screen changed."
+        time.sleep(1)
+    return f"Couldn't find '{text}' on the screen."
+
+
+def read_screen_aloud() -> str:
+    """Read the text of the focused window OUT LOUD, locally. The text is never sent to OpenAI."""
+    words, *_ = _screen_words(_active_window_region())
+    text = " ".join(w[3] for w in words[:80])
+    if not text:
+        return "Found no readable text on the screen."
+    speak(text)
+    return f"Read {min(len(words), 80)} words from the screen aloud to Raju. (Content kept private.)"
+
+
 def confirm(question: str) -> bool:
     """Ask out loud and wait up to 6 seconds for a spoken yes."""
     speak(question)
@@ -103,7 +209,7 @@ def confirm(question: str) -> bool:
     return any(w in answer for w in ("yes", "yeah", "yep", "ja", "sure", "do it"))
 
 
-TOOLS_IMPL = {"open_app": open_app, "close_app": close_app, "set_volume": set_volume, "create_folder": create_folder}
+TOOLS_IMPL = {"click_on_screen": click_on_screen, "read_screen_aloud": read_screen_aloud, "open_app": open_app, "close_app": close_app, "set_volume": set_volume, "create_folder": create_folder}
 
 TOOLS_SCHEMA = [
     {"type": "function", "function": {
@@ -112,6 +218,19 @@ TOOLS_SCHEMA = [
         "parameters": {"type": "object", "properties": {
             "name": {"type": "string", "enum": list(ALLOWED_APPS)}},
             "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "click_on_screen",
+        "description": ("Find visible text on the screen and click it, like a button, a link or a profile name. "
+                        "Use it after opening an app when a choice appears, e.g. a Chrome profile picker. "
+                        "You cannot see the screen yourself: pass the exact label the user means."),
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string", "description": "Label to click, e.g. 'Job' or 'Sign in'"}},
+            "required": ["text"]}}},
+    {"type": "function", "function": {
+        "name": "read_screen_aloud",
+        "description": ("Read the text in the focused window out loud to Raju. Use when he asks what is on "
+                        "the screen. The text is spoken directly and not shown to you."),
+        "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
         "name": "close_app",
         "description": "Close an application that is running.",
@@ -131,8 +250,13 @@ TOOLS_SCHEMA = [
 ]
 
 SYSTEM = ("You are Kavi, Raju's personal assistant on his Ubuntu laptop. "
-          "Use the tools when he asks for a task. Otherwise just chat normally and answer his questions. "
-          "Your replies are spoken aloud, so keep them short and natural, one or two sentences, no lists or markdown.")
+          "Use the tools when he asks for a task, and chain them yourself without asking, "
+          "e.g. 'Raju Job profile' means: open_app chrome, then click_on_screen 'Raju Job'. "
+          "Chrome is his job browser and shows a profile picker with 'Raju Job' and his other profile. "
+          "Clicking a profile name opens that profile, no extra sign-in step is needed. "
+          "You cannot see the screen. Never guess labels like 'Sign in'; if unsure, use read_screen_aloud "
+          "or ask Raju which word to click. If a click 'may not have worked', try once more, then tell him. "
+          "Otherwise just chat normally. Replies are spoken aloud: one or two short sentences, no lists or markdown.")
 
 
 # ---------- voice (runs fully on your laptop, audio never leaves it) ----------
@@ -141,7 +265,7 @@ SAMPLE_RATE = 16000
 BLOCK = 480                 # 30 ms of audio per block
 END_SILENCE = 0.8           # seconds of quiet that mean "he's done talking"
 MAX_UTTERANCE = 15          # seconds, safety cap
-AWAKE_SECONDS = 8           # after a reply, follow-ups don't need "Kavi"
+AWAKE_SECONDS = 20          # after a reply, follow-ups don't need "Kavi"
 WAKE_WORDS = ("kavi", "kabi", "cavi", "kavy", "kavee", "kavvy", "cavvy", "gavi", "kahvi", "kobi")
 
 
@@ -166,7 +290,7 @@ def calibrate() -> float:
 
 def record_utterance(threshold: float, max_wait: float | None = None):
     """Wait for speech, record until he stops talking. Returns audio or None."""
-    preroll, voiced = deque(maxlen=10), []
+    preroll, voiced = deque(maxlen=20), []  # keep 0.6 s before speech so "Kavi" isn't cut off
     started, silent_blocks, waited_blocks = False, 0, 0
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK) as stream:
         while True:
@@ -232,22 +356,21 @@ STOP_PHRASES = {"quit", "exit", "stop kavi", "bye kavi", "goodbye"}
 
 
 def ask_llm(messages, text) -> str:
+    """Let the model chain tools, e.g. open Chrome, then click the Job profile."""
     messages.append({"role": "user", "content": text})
-    resp = client.chat.completions.create(model=MODEL, messages=messages, tools=TOOLS_SCHEMA)
-    msg = resp.choices[0].message
-    messages.append(msg)
-    if not msg.tool_calls:
-        return msg.content
-    for call in msg.tool_calls:
-        args = json.loads(call.function.arguments or "{}")
-        fn = TOOLS_IMPL.get(call.function.name)
-        result = fn(**args) if fn else "Unknown tool."
-        print(f"  [{call.function.name}] {result}")
-        messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
-    final = client.chat.completions.create(model=MODEL, messages=messages)
-    reply = final.choices[0].message.content
-    messages.append({"role": "assistant", "content": reply})
-    return reply
+    for _ in range(6):  # max 6 tool rounds per command
+        resp = client.chat.completions.create(model=MODEL, messages=messages, tools=TOOLS_SCHEMA)
+        msg = resp.choices[0].message
+        messages.append(msg)
+        if not msg.tool_calls:
+            return msg.content
+        for call in msg.tool_calls:
+            args = json.loads(call.function.arguments or "{}")
+            fn = TOOLS_IMPL.get(call.function.name)
+            result = fn(**args) if fn else "Unknown tool."
+            print(f"  [{call.function.name}] {result}")
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+    return "That took too many steps, I stopped."
 
 
 def main():
@@ -286,4 +409,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nKavi stopped.")

@@ -15,7 +15,15 @@ Speech recognition and the voice both run locally on the laptop. Only the text o
 5. **Act** – Python runs the tool.
 6. **Speak** – Piper reads the reply out loud.
 
-After Kavi replies, follow-up commands for the next 8 seconds don't need the wake word.
+After Kavi replies, follow-up commands for the next 20 seconds don't need the wake word.
+
+### Screen reading (fully local)
+
+Kavi takes a screenshot, reads it with Tesseract OCR and clicks with `xdotool`, all on your laptop.
+The screenshot and its text are **never sent to OpenAI**. The model only sends the label to click
+("Raju Job") and gets back "clicked" or "not found". Text read from the screen goes straight to the
+speakers. After each click, Kavi checks the screen changed and saves a debug image with a red circle
+where it clicked at `/tmp/kavi_last_click.png`.
 
 ## What it can do
 
@@ -25,6 +33,8 @@ After Kavi replies, follow-up commands for the next 8 seconds don't need the wak
 | "Kavi, close Chrome" | Closes it |
 | "Kavi, volume 30" | Sets the system volume |
 | "Kavi, make a folder called test" | Asks out loud, then creates `~/test` |
+| "Kavi, open Chrome and click Raju Job" | Finds the text on screen and clicks it |
+| "Kavi, what's on the screen?" | Reads the focused window's text out loud |
 | "Bye Kavi" | Stops Kavi |
 
 Kavi can also just chat and answer questions.
@@ -34,7 +44,8 @@ Kavi can also just chat and answer questions.
 - The API key lives in `.env`, which is git-ignored. The model never sees it.
 - Kavi can only open and close apps from a fixed list.
 - Folders can only be created inside the home folder. `.ssh`, `.gnupg`, `.aws`, `.env` and browser profiles are blocked.
-- Kavi asks before doing anything risky.
+- Kavi asks before doing anything risky, including clicking buttons like delete, pay, send or submit.
+- Screenshots and screen text stay on the laptop.
 - VS Code and the terminal can't be closed, because Kavi runs inside them.
 
 ## Setup
@@ -43,7 +54,7 @@ Tested on Ubuntu with X11 and a GTX 1650 (4 GB). Needs Python 3.10 or newer.
 
 ```bash
 # system packages
-sudo apt install libportaudio2 alsa-utils
+sudo apt install libportaudio2 alsa-utils tesseract-ocr xdotool
 
 # python environment
 python3 -m venv venv
@@ -86,7 +97,7 @@ The first run downloads the Whisper model (about 500 MB). It's slow and shows no
 These settings are near the top of the voice section in `kavi.py`:
 
 - `END_SILENCE` – how long a pause ends a command (default 0.8 s). Raise it if Kavi cuts you off.
-- `AWAKE_SECONDS` – how long follow-ups work without the wake word.
+- `AWAKE_SECONDS` – how long follow-ups work without the wake word (default 20 s).
 - `WAKE_WORDS` – spellings Whisper might use for "Kavi".
 - `WhisperModel("small", ...)` – switch to `"medium"` for better accuracy. It's slower and uses about 2 GB of VRAM.
 
@@ -95,7 +106,7 @@ These settings are near the top of the voice section in `kavi.py`:
 | Platform | Status |
 |---|---|
 | Ubuntu / Linux (X11) | Working |
-| Linux (Wayland) | Not tested. Needs `ydotool` instead of `xdotool` for future typing and clicking tools |
+| Linux (Wayland) | Not tested. Clicking needs `ydotool` instead of `xdotool` |
 | Windows | Planned, help wanted |
 | macOS | Planned, help wanted |
 
@@ -103,11 +114,16 @@ Linux-specific parts that need a version for each OS:
 - Opening and closing apps (`subprocess` and `pkill`)
 - Volume (`pactl`)
 - Audio playback (`aplay`)
+- Clicking and window info (`xdotool`)
 
 ## Roadmap
 
 - [ ] Browser profiles ("open chrome work")
-- [ ] More tools: open files and projects, screenshots, type text (xdotool)
+- [x] Local screen reading and clicking (Tesseract + xdotool)
+- [ ] openWakeWord for a lighter, more reliable "Kavi" wake word, with a chime
+- [ ] Playwright browser control for websites (dedicated Chrome profile over CDP)
+- [ ] Local memory (preferences, past tasks)
+- [ ] More tools: open files and projects, type text
 - [ ] Run at startup as a background service
 - [ ] Split OS-specific code into `platforms/linux.py`, `windows.py` and `macos.py`
 - [ ] Windows support
