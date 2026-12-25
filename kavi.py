@@ -1,6 +1,6 @@
 """
 Kavi: speak -> faster-whisper (local GPU) -> LLM picks a tool -> Python runs it -> Piper speaks the reply (local).
-Hands-free: say "Kavi, open Chrome". For 8 seconds after a reply, follow-ups don't need "Kavi".
+Hands-free: say "Kavi, open Chrome". For 20 seconds after a reply, follow-ups don't need "Kavi".
 
 Setup:
     sudo apt install libportaudio2 alsa-utils tesseract-ocr xdotool
@@ -19,6 +19,7 @@ load_dotenv()
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -68,6 +69,8 @@ def open_app(name: str) -> str:
     cmd = ALLOWED_APPS.get(name)
     if not cmd:
         return f"'{name}' is not allowed. Allowed: {list(ALLOWED_APPS)}"
+    if not shutil.which(cmd[0]):
+        return f"{name} is not installed."
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return f"Opened {name}."
 
@@ -82,15 +85,17 @@ def close_app(name: str) -> str:
 
 def set_volume(percent: int) -> str:
     percent = max(0, min(100, int(percent)))
-    subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{percent}%"])
+    r = subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{percent}%"])
+    if r.returncode != 0:
+        return "Could not change the volume."
     return f"Volume set to {percent}%."
 
 
 def create_folder(path: str) -> str:
     target = (HOME / path).resolve()
-    if not str(target).startswith(str(HOME)):
+    if not target.is_relative_to(HOME.resolve()):
         return "Refused: only inside your home folder."
-    if any(b in str(target.relative_to(HOME)) for b in BLOCKED):
+    if any(b in str(target.relative_to(HOME.resolve())) for b in BLOCKED):
         return "Refused: protected location."
     if not confirm(f"Should I create the folder {target.name}? Say yes or no."):
         return "Cancelled by user."
@@ -109,7 +114,14 @@ def _grab(region=None):
     """Screenshot (all monitors, or one region). Returns PIL image and its top-left offset."""
     Shot = getattr(mss, "MSS", None) or mss.mss  # newer mss renamed the class
     with Shot() as sct:
-        mon = region or sct.monitors[0]
+        full = sct.monitors[0]
+        mon = full
+        if region:  # clamp: a window hanging off the screen edge makes mss fail
+            x1, y1 = max(region["left"], full["left"]), max(region["top"], full["top"])
+            x2 = min(region["left"] + region["width"], full["left"] + full["width"])
+            y2 = min(region["top"] + region["height"], full["top"] + full["height"])
+            if x2 > x1 and y2 > y1:
+                mon = {"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1}
         shot = sct.grab(mon)
     return Image.frombytes("RGB", shot.size, shot.rgb), mon["left"], mon["top"]
 
@@ -136,7 +148,8 @@ def _active_window_region():
         out = subprocess.run(["xdotool", "getactivewindow", "getwindowgeometry", "--shell"],
                              capture_output=True, text=True).stdout
         g = dict(line.split("=") for line in out.split())
-        return {"left": int(g["X"]), "top": int(g["Y"]), "width": int(g["WIDTH"]), "height": int(g["HEIGHT"])}
+        return {"left": int(g["X"]), "top": int(g["Y"]), "width": int(g["WIDTH"]), "height": int(g["HEIGHT"]),
+                "id": g["WINDOW"]}
     except Exception:
         return None
 
@@ -163,7 +176,23 @@ def _find(target: str, words):
     return None
 
 
-DEBUG_SHOT = Path("/tmp/kavi_last_click.png")  # local only: last screenshot with a red dot where Kavi clicked
+OWN_WINDOW = None  # set in main(): the window Kavi runs in. It prints your commands, so never click there.
+
+
+def _clickable_words():
+    """Words in the focused window. If that is Kavi's own window, the rest of the screen instead."""
+    region = _active_window_region()
+    if region and not (OWN_WINDOW and region["id"] == OWN_WINDOW["id"]):
+        return _screen_words(region)
+    words, img, left, top = _screen_words()
+    own = region or OWN_WINDOW
+    if own:
+        words = [w for w in words if not (own["left"] <= w[1] < own["left"] + own["width"]
+                                          and own["top"] <= w[2] < own["top"] + own["height"])]
+    return words, img, left, top
+
+
+DEBUG_SHOT = HOME / ".cache" / "kavi" / "last_click.png"  # local only: last screenshot with a red dot where Kavi clicked
 
 
 def click_on_screen(text: str) -> str:
@@ -172,7 +201,7 @@ def click_on_screen(text: str) -> str:
         if not confirm(f"That clicks {text}. Are you sure? Say yes or no."):
             return "Cancelled by user."
     for _ in range(5):
-        words, img, left, top = _screen_words()
+        words, img, left, top = _clickable_words()
         pos = _find(text, words)
         if pos:
             x, y = pos
@@ -181,12 +210,14 @@ def click_on_screen(text: str) -> str:
             subprocess.run(["xdotool", "click", "1"])
             d = ImageDraw.Draw(img)
             d.ellipse((x - left - 8, y - top - 8, x - left + 8, y - top + 8), outline="red", width=3)
+            DEBUG_SHOT.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             img.save(DEBUG_SHOT)
             time.sleep(1.5)                       # did anything happen?
-            if _find(text, _screen_words()[0]) == pos:
+            again = _find(text, _clickable_words()[0])
+            if again and abs(again[0] - x) < 6 and abs(again[1] - y) < 6:  # OCR jitters a pixel or two
                 return (f"Clicked '{text}', but it is still on the screen in the same place, "
                         "so the click may not have worked.")
-            return f"Clicked '{text}' and the screen changed."
+            return f"Clicked '{text}' and it is no longer in that place."
         time.sleep(1)
     return f"Couldn't find '{text}' on the screen."
 
@@ -206,7 +237,17 @@ def confirm(question: str) -> bool:
     speak(question)
     answer = hear(WHISPER, THRESHOLD, max_wait=6).lower()
     print(f"  (answer: {answer or 'nothing'})")
-    return any(w in answer for w in ("yes", "yeah", "yep", "ja", "sure", "do it"))
+    return is_yes(answer)
+
+
+YES_WORDS = {"yes", "yeah", "yep", "ja", "sure"}
+NO_WORDS = {"no", "not", "nope", "nein", "never", "don't", "dont", "cancel", "stop", "wait"}
+
+
+def is_yes(answer: str) -> bool:
+    """Whole words only, and any 'no' word wins: "I'm not sure" is not a yes."""
+    words = set(re.findall(r"[a-z']+", answer.lower().replace("\u2019", "'")))
+    return bool(words & YES_WORDS or {"do", "it"} <= words) and not words & NO_WORDS
 
 
 TOOLS_IMPL = {"click_on_screen": click_on_screen, "read_screen_aloud": read_screen_aloud, "open_app": open_app, "close_app": close_app, "set_volume": set_volume, "create_folder": create_folder}
@@ -352,29 +393,66 @@ def speak(text: str):
 
 # ---------- main loop ----------
 
-STOP_PHRASES = {"quit", "exit", "stop kavi", "bye kavi", "goodbye"}
+STOP_PHRASES = {"quit", "exit", "bye", "goodbye", "stop"}
+KEEP_TURNS = 10  # how many past commands the model still sees
+
+
+def is_stop(text: str, awake: bool) -> bool:
+    """'Bye, Kavi' or 'Kavi, exit' always stop. Plain 'exit' only while Kavi is awake."""
+    words = re.findall(r"[a-z]+", text.lower())
+    rest = [w for w in words if w not in WAKE_WORDS]
+    return " ".join(rest) in STOP_PHRASES and (awake or len(rest) < len(words))
+
+
+def run_tool(call) -> str:
+    """Run one tool. A failure is reported to the model instead of crashing Kavi."""
+    fn = TOOLS_IMPL.get(call.function.name)
+    if not fn:
+        return "Unknown tool."
+    try:
+        return fn(**json.loads(call.function.arguments or "{}"))
+    except Exception as e:
+        print(f"  [{call.function.name}] error: {e}")
+        return f"The tool failed ({type(e).__name__})."
+
+
+def trim_history(messages):
+    """Keep the system prompt and the last KEEP_TURNS commands, cutting only at a user message."""
+    users = [i for i, m in enumerate(messages) if isinstance(m, dict) and m["role"] == "user"]
+    if len(users) > KEEP_TURNS:
+        del messages[1:users[-KEEP_TURNS]]
 
 
 def ask_llm(messages, text) -> str:
     """Let the model chain tools, e.g. open Chrome, then click the Job profile."""
+    trim_history(messages)
+    start = len(messages)
     messages.append({"role": "user", "content": text})
+    try:
+        return _tool_loop(messages)
+    except Exception as e:
+        del messages[start:]  # a half-finished turn would break every later request
+        print(f"  (LLM error: {e})")
+        return "Sorry, I couldn't reach the language model."
+
+
+def _tool_loop(messages) -> str:
     for _ in range(6):  # max 6 tool rounds per command
         resp = client.chat.completions.create(model=MODEL, messages=messages, tools=TOOLS_SCHEMA)
         msg = resp.choices[0].message
         messages.append(msg)
         if not msg.tool_calls:
-            return msg.content
+            return msg.content or ""
         for call in msg.tool_calls:
-            args = json.loads(call.function.arguments or "{}")
-            fn = TOOLS_IMPL.get(call.function.name)
-            result = fn(**args) if fn else "Unknown tool."
+            result = run_tool(call)
             print(f"  [{call.function.name}] {result}")
             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
     return "That took too many steps, I stopped."
 
 
 def main():
-    global WHISPER, THRESHOLD
+    global WHISPER, THRESHOLD, OWN_WINDOW
+    OWN_WINDOW = _active_window_region()  # keep Kavi's terminal focused while it starts
     messages = [{"role": "system", "content": SYSTEM}]
     WHISPER = load_whisper()
     THRESHOLD = calibrate()
@@ -387,7 +465,12 @@ def main():
         if not text:
             continue
 
-        if time.time() < awake_until:
+        awake = time.time() < awake_until
+        if is_stop(text, awake):
+            speak("Bye Raju.")
+            break
+
+        if awake:
             command = text                      # follow-up, no wake word needed
         else:
             command = strip_wake_word(text)
@@ -400,10 +483,6 @@ def main():
                 continue
 
         print(f"You said: {command}")
-        if command.lower().strip(" .!") in STOP_PHRASES:
-            speak("Bye Raju.")
-            break
-
         speak(ask_llm(messages, command))
         awake_until = time.time() + AWAKE_SECONDS
 
