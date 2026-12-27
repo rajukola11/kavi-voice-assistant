@@ -25,11 +25,12 @@ import subprocess
 import time
 from collections import deque
 from pathlib import Path
+from urllib.parse import quote_plus
 
 import numpy as np
 import sounddevice as sd
 from faster_whisper import WhisperModel
-from openai import OpenAI
+from openai import AuthenticationError, OpenAI
 import mss
 import pytesseract
 from PIL import Image, ImageDraw
@@ -73,6 +74,33 @@ def open_app(name: str) -> str:
         return f"{name} is not installed."
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return f"Opened {name}."
+
+
+# Only these sites can be opened: (home page, search page). Add more as you need them.
+ALLOWED_SITES = {
+    "linkedin": ("https://www.linkedin.com/", "https://www.linkedin.com/search/results/all/?keywords={}"),
+    "linkedin jobs": ("https://www.linkedin.com/jobs/", "https://www.linkedin.com/jobs/search/?keywords={}"),
+    "google": ("https://www.google.com/", "https://www.google.com/search?q={}"),
+    "youtube": ("https://www.youtube.com/", "https://www.youtube.com/results?search_query={}"),
+    "github": ("https://github.com/", "https://github.com/search?q={}"),
+    "gmail": ("https://mail.google.com/", "https://mail.google.com/mail/#search/{}"),
+}
+BROWSERS = ["chrome", "firefox", "brave"]
+
+
+def open_website(site: str, search: str = "", browser: str = "chrome") -> str:
+    """Open an allowed site directly, optionally on its search results."""
+    if site not in ALLOWED_SITES:
+        return f"'{site}' is not allowed. Allowed: {list(ALLOWED_SITES)}"
+    if browser not in BROWSERS:
+        return f"'{browser}' is not a browser Kavi can use. Allowed: {BROWSERS}"
+    cmd = ALLOWED_APPS[browser]
+    if not shutil.which(cmd[0]):
+        return f"{browser} is not installed."
+    home, results = ALLOWED_SITES[site]
+    url = results.format(quote_plus(search.strip())) if search.strip() else home
+    subprocess.Popen(cmd + [url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return f"Opened {site} in {browser}" + (f", searching for '{search.strip()}'." if search.strip() else ".")
 
 
 def close_app(name: str) -> str:
@@ -222,9 +250,23 @@ def click_on_screen(text: str) -> str:
     return f"Couldn't find '{text}' on the screen."
 
 
+# If any of this is visible, Kavi refuses to read the whole window. Masking single words is not
+# enough: OCR splits a key into several pieces.
+SECRET_SIGNS = re.compile(
+    r"sk-|ghp_|github_pat_|AKIA|xox[bp]-|whsec_|-----BEGIN|\.env\b"
+    r"|api[ _-]?key|secret|token|passw|passwor[td]|kennwort", re.IGNORECASE)
+
+
 def read_screen_aloud() -> str:
     """Read the text of the focused window OUT LOUD, locally. The text is never sent to OpenAI."""
-    words, *_ = _screen_words(_active_window_region())
+    region = _active_window_region()
+    if region is None:
+        return "Refused: could not tell which window is focused."
+    if OWN_WINDOW and region["id"] == OWN_WINDOW["id"]:
+        return "Refused: Kavi's own window is focused. Ask Raju to click the window he wants read."
+    words, *_ = _screen_words(region)
+    if SECRET_SIGNS.search(" ".join(w[3] for w in words)):  # all words, not just the ones read out
+        return "Refused: the window seems to show a key or password, so nothing was read."
     text = " ".join(w[3] for w in words[:80])
     if not text:
         return "Found no readable text on the screen."
@@ -250,7 +292,7 @@ def is_yes(answer: str) -> bool:
     return bool(words & YES_WORDS or {"do", "it"} <= words) and not words & NO_WORDS
 
 
-TOOLS_IMPL = {"click_on_screen": click_on_screen, "read_screen_aloud": read_screen_aloud, "open_app": open_app, "close_app": close_app, "set_volume": set_volume, "create_folder": create_folder}
+TOOLS_IMPL = {"open_website": open_website, "click_on_screen": click_on_screen, "read_screen_aloud": read_screen_aloud, "open_app": open_app, "close_app": close_app, "set_volume": set_volume, "create_folder": create_folder}
 
 TOOLS_SCHEMA = [
     {"type": "function", "function": {
@@ -259,6 +301,15 @@ TOOLS_SCHEMA = [
         "parameters": {"type": "object", "properties": {
             "name": {"type": "string", "enum": list(ALLOWED_APPS)}},
             "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "open_website",
+        "description": ("Open a website directly, or its search results. Use this instead of clicking when Raju "
+                        "names a site or wants to search. For job searches use 'linkedin jobs'."),
+        "parameters": {"type": "object", "properties": {
+            "site": {"type": "string", "enum": list(ALLOWED_SITES)},
+            "search": {"type": "string", "description": "What to search for. Leave out to open the home page."},
+            "browser": {"type": "string", "enum": BROWSERS, "description": "Default chrome."}},
+            "required": ["site"]}}},
     {"type": "function", "function": {
         "name": "click_on_screen",
         "description": ("Find visible text on the screen and click it, like a button, a link or a profile name. "
@@ -295,6 +346,9 @@ SYSTEM = ("You are Kavi, Raju's personal assistant on his Ubuntu laptop. "
           "e.g. 'Raju Job profile' means: open_app chrome, then click_on_screen 'Raju Job'. "
           "Chrome is his job browser and shows a profile picker with 'Raju Job' and his other profile. "
           "Clicking a profile name opens that profile, no extra sign-in step is needed. "
+          "To open a site or search it, use open_website, not click_on_screen. "
+          "Speech recognition mishears names: 'linker in', 'link it in' or 'linked in' means LinkedIn. "
+          "You only hear Raju, you cannot see what he types. "
           "You cannot see the screen. Never guess labels like 'Sign in'; if unsure, use read_screen_aloud "
           "or ask Raju which word to click. If a click 'may not have worked', try once more, then tell him. "
           "Otherwise just chat normally. Replies are spoken aloud: one or two short sentences, no lists or markdown.")
@@ -304,7 +358,7 @@ SYSTEM = ("You are Kavi, Raju's personal assistant on his Ubuntu laptop. "
 
 SAMPLE_RATE = 16000
 BLOCK = 480                 # 30 ms of audio per block
-END_SILENCE = 0.8           # seconds of quiet that mean "he's done talking"
+END_SILENCE = 1.3           # seconds of quiet that mean "he's done talking"
 MAX_UTTERANCE = 15          # seconds, safety cap
 AWAKE_SECONDS = 20          # after a reply, follow-ups don't need "Kavi"
 WAKE_WORDS = ("kavi", "kabi", "cavi", "kavy", "kavee", "kavvy", "cavvy", "gavi", "kahvi", "kobi")
@@ -356,7 +410,7 @@ def record_utterance(threshold: float, max_wait: float | None = None):
 
 
 def transcribe(whisper, audio) -> str:
-    segments, _ = whisper.transcribe(audio, language="en", vad_filter=True, initial_prompt="Kavi")
+    segments, _ = whisper.transcribe(audio, language="en", vad_filter=True, initial_prompt="Kavi, open LinkedIn, Chrome, Firefox, Brave, YouTube, GitHub, Gmail.")
     return " ".join(s.text for s in segments).strip()
 
 
@@ -430,6 +484,9 @@ def ask_llm(messages, text) -> str:
     messages.append({"role": "user", "content": text})
     try:
         return _tool_loop(messages)
+    except AuthenticationError:
+        del messages[start:]
+        return "My API key is invalid or expired. Please update it in the env file."
     except Exception as e:
         del messages[start:]  # a half-finished turn would break every later request
         print(f"  (LLM error: {e})")
